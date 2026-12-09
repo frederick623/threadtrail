@@ -54,13 +54,23 @@ class CallableLLM:
 
 
 class CallableEmbedder:
-    """Wrap `fn(texts) -> vectors`; array results are converted to lists."""
+    """Wrap `fn(texts) -> vectors`, sync or async; array results are converted to lists."""
 
     def __init__(self, fn: Callable[[list[str]], Any]) -> None:
         self._fn = fn
+        self.model_name = f"{getattr(fn, '__module__', '')}.{getattr(fn, '__qualname__', type(fn).__qualname__)}"
 
-    def embed(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
+    def embed(self, texts: list[str], *, is_query: bool = False) -> Any:
         vectors = self._fn(texts)
+        if inspect.isawaitable(vectors):
+            return self._convert_later(vectors)
+        return self._convert(vectors)
+
+    async def _convert_later(self, pending: Any) -> list[list[float]]:
+        return self._convert(await pending)
+
+    @staticmethod
+    def _convert(vectors: Any) -> list[list[float]]:
         if hasattr(vectors, "tolist"):
             vectors = vectors.tolist()
         return [[float(x) for x in v] for v in vectors]
@@ -77,6 +87,15 @@ def as_llm(llm: Any) -> JsonLLM | None:
     if callable(llm):
         return CallableLLM(llm)
     raise TypeError("llm must provide complete_json(), be a callable taking chat messages, or be a GGUF path")
+
+
+def embedder_identity(embedder: Embedder | None) -> str | None:
+    """Name the vector space: `model_name` (and `dim`) when the client exposes them, else its class."""
+    if embedder is None:
+        return None
+    name = getattr(embedder, "model_name", None) or f"{type(embedder).__module__}.{type(embedder).__qualname__}"
+    dim = getattr(embedder, "dim", None)
+    return f"{name}:{dim}" if dim else str(name)
 
 
 def as_embedder(embedder: Any) -> Embedder | None:

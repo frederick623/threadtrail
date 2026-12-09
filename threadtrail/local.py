@@ -19,6 +19,7 @@ class SentenceTransformerEmbedder:
         except ImportError as exc:
             raise ImportError("Install the threadtrail[embeddings] extra for local semantic retrieval") from exc
         self._model = SentenceTransformer(str(path), local_files_only=True, trust_remote_code=False)
+        self.model_name = str(path)
 
     def embed(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
         return self._model.encode(texts, normalize_embeddings=True, show_progress_bar=False).tolist()

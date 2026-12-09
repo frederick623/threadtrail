@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from array import array
+from collections.abc import Iterable, Sequence
 
 from .models import Attribution
 
@@ -105,16 +107,55 @@ def find_ticket_refs(text: str, pattern: str = DEFAULT_TICKET_PATTERN) -> tuple[
 
 def contains_phrase(haystack_normalized: str, phrase: str) -> bool:
     p = normalize_for_match(phrase)
-    return bool(p) and re.search(rf"(?<!\w){re.escape(p)}(?!\w)", haystack_normalized) is not None
+    # The substring test skips compiling a regex for every topic alias that cannot match anyway.
+    return bool(p) and p in haystack_normalized and \
+        re.search(rf"(?<!\w){re.escape(p)}(?!\w)", haystack_normalized) is not None
 
 
-def cosine(a: list[float] | None, b: list[float] | None) -> float:
+def cosine(a: Sequence[float] | None, b: Sequence[float] | None) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
     dot = sum(x * y for x, y in zip(a, b))
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(y * y for y in b))
     return dot / (na * nb) if na > 1e-9 and nb > 1e-9 else 0.0
+
+
+def pack_vector(vector: Sequence[float] | None) -> bytes | None:
+    """Stored vectors are float32 bytes: a quarter of the size of JSON and readable without parsing."""
+    return array("f", vector).tobytes() if vector else None
+
+
+def unpack_vector(blob: bytes | None) -> list[float] | None:
+    return array("f", blob).tolist() if blob else None
+
+
+def nearest(rows: Iterable[tuple[str, bytes]], query: Sequence[float] | None, k: int,
+            floor: float = float("-inf")) -> list[tuple[str, float]]:
+    """The `k` keys whose best packed vector is most similar to `query`, keeping only similarities >= `floor`."""
+    if not query or k <= 0:
+        return []
+    width = 4 * len(query)
+    rows = [(key, blob) for key, blob in rows if blob and len(blob) == width]
+    if not rows:
+        return []
+    best: dict[str, float] = {}
+    for (key, _), sim in zip(rows, _similarities([blob for _, blob in rows], query), strict=True):
+        if sim >= floor and sim > best.get(key, float("-inf")):
+            best[key] = sim
+    return sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
+
+
+def _similarities(blobs: list[bytes], query: Sequence[float]) -> list[float]:
+    try:
+        import numpy as np
+    except ImportError:  # stdlib fallback: same result, several times slower
+        return [cosine(query, array("f", blob)) for blob in blobs]
+    matrix = np.frombuffer(b"".join(blobs), dtype=np.float32).reshape(len(blobs), len(query))
+    q = np.asarray(query, dtype=np.float32)
+    norms = np.linalg.norm(matrix, axis=1) * np.linalg.norm(q)
+    dots = matrix @ q
+    return np.divide(dots, norms, out=np.zeros_like(dots), where=norms > 1e-9).tolist()
 
 
 class HashingEmbedder:

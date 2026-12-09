@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
@@ -10,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from .adapters import as_embedder, as_llm
+from .adapters import as_embedder, as_llm, embedder_identity
 from .llm import LLMClaimExtractor, LLMEventJudge, LLMTopicJudge
 from .matching import ExactEventJudge, ExactTopicJudge, different_context, different_occurrences
 from .models import (
@@ -40,10 +41,10 @@ from .store import TrackerStore
 from .text import (
     DEFAULT_TICKET_PATTERN,
     contains_phrase,
-    cosine,
     detect_attribution,
     find_ticket_refs,
     locate_quote,
+    nearest,
     normalize_for_match,
 )
 from .view import ProgressView, ThreadView, build_thread_view, build_view, validate_view_role
@@ -53,6 +54,9 @@ from .view import ProgressView, ThreadView, build_thread_view, build_view, valid
 class TrackerConfig:
     max_topic_candidates: int = 8
     max_event_candidates: int = 12
+    # Similarity scales differ by model (unrelated text scores ~0.5 with BGE, ~0 with hashing), so the embedder
+    # proposes its `semantic_top_k` nearest topics/events; `semantic_min_similarity` is only a floor.
+    semantic_top_k: int = 5
     semantic_min_similarity: float = 0.25
     recent_events_per_candidate: int = 3
     ticket_pattern: str = DEFAULT_TICKET_PATTERN
@@ -165,6 +169,7 @@ class Tracker:
                 if latest is not None and latest > rank:
                     self.store.insert_record(record, state="superseded", extracted=False)
                     return IngestResult(record.key, "stale")
+                await self._sync_embedding_index()
                 return await self._ingest_locked(record, rank, drafts)
 
     async def ingest_many(self, records: Iterable[str | SourceRecord | Mapping[str, Any]]) -> list[IngestResult]:
@@ -189,7 +194,7 @@ class Tracker:
         if not valid:
             return result
 
-        vectors = self._vectors([f"{d.subject} {d.assertion} {d.scope or ''}" for d in valid])
+        vectors = await self._vectors([f"{d.subject} {d.assertion} {d.scope or ''}" for d in valid])
         for i, (draft, vec) in enumerate(zip(valid, vectors, strict=True)):
             claim = self.store.insert_claim(record_id, record, i, draft, vec)
             self.store.add_relationships(claim, draft.relationships,
@@ -203,10 +208,30 @@ class Tracker:
             result.claims.append(outcome)
         return result
 
-    def _vectors(self, texts: list[str]) -> list[list[float] | None]:
+    async def _vectors(self, texts: list[str]) -> list[list[float] | None]:
         if self.embedder is None or not texts:
             return [None] * len(texts)
-        return list(self.embedder.embed(texts))
+        embed = self.embedder.embed
+        if inspect.iscoroutinefunction(embed):
+            vectors = await embed(texts)
+        else:
+            # Local inference is CPU-bound: run it off the event loop so the host stays responsive.
+            vectors = await asyncio.to_thread(embed, texts)
+            if inspect.isawaitable(vectors):
+                vectors = await vectors
+        return list(vectors)
+
+    def _nearest(self, rows: Iterable[tuple[str, bytes]], query: list[float] | None) -> list[tuple[str, float]]:
+        """The `semantic_top_k` closest keys (best vector per key) at or above the similarity floor."""
+        return nearest(rows, query, self.config.semantic_top_k, self.config.semantic_min_similarity)
+
+    async def _sync_embedding_index(self) -> None:
+        """Vectors from different models are not comparable: re-embed stored text when the embedder changed."""
+        current = embedder_identity(self.embedder)
+        if self.store.get_meta("embedding_model") != current:
+            if self.embedder is not None:
+                await self._reembed_all()
+            self.store.set_meta("embedding_model", current)
 
     def _prepare_draft(self, record: SourceRecord, draft: ClaimDraft) -> tuple[ClaimDraft | None, str]:
         quote = locate_quote(draft.quote, record.text)
@@ -261,15 +286,10 @@ class Tracker:
                 if ev.topic_id:
                     add(ev.topic_id, "fts", 1.0)
         if self.embedder is not None:
-            threshold = self.config.semantic_min_similarity
-            for tid, vec in self.store.topic_embeddings().items():
-                sim = cosine(claim.embedding, vec)
-                if sim >= threshold:
-                    add(tid, "semantic", sim)
-            for tid, vec in self.store.routed_claim_embeddings():
-                sim = cosine(claim.embedding, vec)
-                if sim >= threshold:
-                    add(tid, "event_semantic", sim)
+            for tid, sim in self._nearest(self.store.topic_vectors(), claim.embedding):
+                add(tid, "semantic", sim)
+            for tid, sim in self._nearest(self.store.routed_claim_vectors(), claim.embedding):
+                add(self.store.resolve_topic_id(tid), "event_semantic", sim)
 
         for tid, why in signals.items():
             if by_project.get(tid) and projects.isdisjoint(by_project[tid]):
@@ -308,18 +328,18 @@ class Tracker:
             return ClaimOutcome(claim.id, None, None, decision.action, None, review_id)
 
         if decision.action == TopicAction.NEW:
-            topic_id = self._create_topic(claim, decision.title, decision.scope, decision.aliases)
+            topic_id = await self._create_topic(claim, decision.title, decision.scope, decision.aliases)
         else:
             topic_id = decision.topic_id or ""
             self._learn_refs(topic_id, claim)
         self.store.set_claim_topic(claim.id, topic_id, "routed")
         return ClaimOutcome(claim.id, topic_id, None, decision.action, None)
 
-    def _create_topic(self, claim: Claim, title: str | None, scope: str | None, aliases: Iterable[str]) -> str:
+    async def _create_topic(self, claim: Claim, title: str | None, scope: str | None, aliases: Iterable[str]) -> str:
         title = title or claim.subject
         scope = scope if scope is not None else claim.scope
         alias_set = {a for a in aliases if a and a.lower() != title.lower()}
-        vec = self._vectors([" ".join([title, scope or "", *sorted(alias_set)])])[0]
+        vec = (await self._vectors([" ".join([title, scope or "", *sorted(alias_set)])]))[0]
         return self.store.insert_topic(title, scope, alias_set, claim.ticket_refs, vec)
 
     def _learn_refs(self, topic_id: str, claim: Claim) -> None:
@@ -334,10 +354,8 @@ class Tracker:
         limit = self.config.max_event_candidates
         scores = self.store.candidate_scores(claim, topic_id, limit)
         if self.embedder is not None:
-            for eid, vecs in self.store.event_claim_embeddings().items():
-                sim = max(cosine(claim.embedding, v) for v in vecs)
-                if sim >= self.config.semantic_min_similarity:
-                    scores[eid] = scores.get(eid, 0) + 1 + sim
+            for eid, sim in self._nearest(self.store.event_claim_vectors(), claim.embedding):
+                scores[eid] = scores.get(eid, 0) + 1 + sim
         return self.store.events_by_ids(sorted(scores, key=lambda eid: (-scores[eid], eid))[:limit])
 
     async def _reconcile(self, claim: Claim, topic_id: str) -> tuple[str, EventAction]:
@@ -439,9 +457,10 @@ class Tracker:
             entity = Entity(entity, EntityKind(kind), name or entity, tuple(aliases), tuple(external_ids))
         async with self._lock:
             with self.store.transaction():
+                await self._sync_embedding_index()
                 self.store.put_entity(entity)
                 if entity.kind == EntityKind.OUTCOME:
-                    vec = self._vectors([" ".join([entity.name, *entity.aliases])])[0]
+                    vec = (await self._vectors([" ".join([entity.name, *entity.aliases])]))[0]
                     if self.store.get_topic(entity.id):
                         self.store.update_topic(entity.id, title=entity.name, aliases=entity.aliases, embedding=vec)
                     else:
@@ -466,16 +485,22 @@ class Tracker:
         return self.entity_view(entity_id, role=role)
 
     async def rebuild_embeddings(self) -> None:
-        """Re-index immutable text with the configured embedder without reprocessing any facts."""
+        """Re-index immutable text with the configured embedder without reprocessing any facts.
+
+        Rarely needed: the next write re-embeds automatically when the embedder's identity changes."""
         async with self._lock:
             with self.store.transaction():
-                claims = self.store.claims(active_only=False)
-                topics = self.store.list_topics()
-                texts = [f"{c.subject} {c.assertion} {c.scope or ''}" for c in claims]
-                texts += [" ".join([t.title, t.scope or "", *t.aliases]) for t in topics]
-                kinds = [("claim", c.id) for c in claims] + [("topic", t.id) for t in topics]
-                for (kind, row_id), vec in zip(kinds, self._vectors(texts), strict=True):
-                    self.store.set_embedding(kind, row_id, vec)
+                await self._reembed_all()
+                self.store.set_meta("embedding_model", embedder_identity(self.embedder))
+
+    async def _reembed_all(self) -> None:
+        claims = self.store.claims(active_only=False)
+        topics = self.store.list_topics()
+        texts = [f"{c.subject} {c.assertion} {c.scope or ''}" for c in claims]
+        texts += [" ".join([t.title, t.scope or "", *t.aliases]) for t in topics]
+        kinds = [("claim", c.id) for c in claims] + [("topic", t.id) for t in topics]
+        for (kind, row_id), vec in zip(kinds, await self._vectors(texts), strict=True):
+            self.store.set_embedding(kind, row_id, vec)
 
     def topics(self, labels: Iterable[str] = (), match: Literal["any", "all"] = "any") -> list[Topic]:
         wanted = set(labels)
@@ -526,7 +551,7 @@ class Tracker:
             with self.store.transaction():
                 topic = self._require_topic(topic_id)
                 merged = sorted({*topic.aliases, *aliases})
-                vec = self._vectors([" ".join([topic.title, topic.scope or "", *merged])])[0]
+                vec = (await self._vectors([" ".join([topic.title, topic.scope or "", *merged])]))[0]
                 self.store.update_topic(topic.id, aliases=merged, embedding=vec)
                 self.store.log_correction("add_aliases", {"topic_id": topic.id, "aliases": list(aliases)})
 
@@ -544,7 +569,7 @@ class Tracker:
                 if topic_id:
                     target = self._require_topic(topic_id).id
                 else:
-                    target = self._create_topic(claim, new_topic_title, new_topic_scope, ())
+                    target = await self._create_topic(claim, new_topic_title, new_topic_scope, ())
                 self.store.set_claim_topic(claim.id, target, "routed")
                 event_id, action = await self._reconcile(self._require_claim(claim.id), target)
                 resolution = {"topic_id": target, "event_id": event_id, "event_action": str(action)}
@@ -645,7 +670,7 @@ class Tracker:
                 if keep.id == drop.id:
                     return
                 aliases = {*keep.aliases, *drop.aliases, drop.title} - {keep.title}
-                vec = self._vectors([" ".join([keep.title, keep.scope or "", *sorted(aliases)])])[0]
+                vec = (await self._vectors([" ".join([keep.title, keep.scope or "", *sorted(aliases)])]))[0]
                 self.store.update_topic(
                     keep.id, aliases=aliases, ticket_refs=[*keep.ticket_refs, *drop.ticket_refs], embedding=vec
                 )

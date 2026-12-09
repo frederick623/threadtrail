@@ -35,6 +35,7 @@ from .models import (
     Topic,
     revision_rank,
 )
+from .text import pack_vector, unpack_vector
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tt_records (
@@ -63,7 +64,7 @@ CREATE TABLE IF NOT EXISTS tt_topics (
   scope       TEXT,
   aliases     TEXT NOT NULL DEFAULT '[]',
   ticket_refs TEXT NOT NULL DEFAULT '[]',
-  embedding   TEXT,
+  embedding   BLOB,
   created_at  TEXT NOT NULL,
   merged_into TEXT
 );
@@ -91,7 +92,7 @@ CREATE TABLE IF NOT EXISTS tt_claims (
   ticket_refs  TEXT NOT NULL DEFAULT '[]',
   labels       TEXT NOT NULL DEFAULT '[]',
   extra        TEXT NOT NULL DEFAULT '{}',
-  embedding    TEXT,
+  embedding    BLOB,
   topic_id     TEXT REFERENCES tt_topics(id),
   route_status TEXT NOT NULL DEFAULT 'pending',
   superseded   INTEGER NOT NULL DEFAULT 0,
@@ -177,6 +178,7 @@ CREATE TABLE IF NOT EXISTS tt_event_refs (
   PRIMARY KEY (claim_id, relation, ref)
 );
 CREATE INDEX IF NOT EXISTS tt_event_ref_lookup ON tt_event_refs(ref, relation);
+CREATE TABLE IF NOT EXISTS tt_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tt_link_support (
   link_id TEXT NOT NULL REFERENCES tt_links(id) ON DELETE CASCADE,
   from_claim TEXT NOT NULL REFERENCES tt_claims(id), to_claim TEXT NOT NULL REFERENCES tt_claims(id),
@@ -236,6 +238,10 @@ class TrackerStore:
                 self._execute("INSERT INTO tt_claim_fts(tt_claim_fts) VALUES('rebuild')")
             self._execute("""INSERT OR IGNORE INTO tt_entities(id, kind, name, aliases)
                              SELECT id, 'outcome', title, aliases FROM tt_topics""")
+            for table in ("tt_claims", "tt_topics"):  # databases written before vectors were packed
+                for row in self._execute(f"SELECT id, embedding FROM {table} WHERE typeof(embedding)='text'").fetchall():
+                    self._execute(f"UPDATE {table} SET embedding=? WHERE id=?",
+                                  (pack_vector(json.loads(row["embedding"])), row["id"]))
 
     def _execute(self, sql: str, args: Iterable[Any] = ()) -> sqlite3.Cursor:
         cursor = self.conn.cursor()
@@ -359,7 +365,7 @@ class TrackerStore:
                 _dumps(list(draft.ticket_refs)),
                 _dumps(list(draft.labels)),
                 _dumps(draft.extra),
-                _dumps(embedding) if embedding else None,
+                pack_vector(embedding),
                 _now(),
             ),
         )
@@ -406,7 +412,7 @@ class TrackerStore:
             topic_id=row["topic_id"],
             route_status=row["route_status"],
             superseded=bool(row["superseded"]),
-            embedding=_loads(row["embedding"], None),
+            embedding=unpack_vector(row["embedding"]),
             event_key=row["event_key"],
         )
 
@@ -416,7 +422,18 @@ class TrackerStore:
 
     def set_embedding(self, kind: str, row_id: str, vector: list[float] | None) -> None:
         table = {"claim": "tt_claims", "topic": "tt_topics"}[kind]
-        self._execute(f"UPDATE {table} SET embedding=? WHERE id=?", (_dumps(vector) if vector else None, row_id))
+        self._execute(f"UPDATE {table} SET embedding=? WHERE id=?", (pack_vector(vector), row_id))
+
+    def get_meta(self, key: str) -> str | None:
+        row = self._execute("SELECT value FROM tt_meta WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def set_meta(self, key: str, value: str | None) -> None:
+        if value is None:
+            self._execute("DELETE FROM tt_meta WHERE key=?", (key,))
+        else:
+            self._execute("INSERT INTO tt_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                          (key, value))
 
     def claims(self, *, active_only: bool = True) -> list[Claim]:
         where = " WHERE c.superseded=0" if active_only else ""
@@ -450,12 +467,12 @@ class TrackerStore:
         ).fetchall()
         return [self.resolve_topic_id(r["topic_id"]) for r in rows]
 
-    def routed_claim_embeddings(self) -> list[tuple[str, list[float]]]:
-        rows = self._execute(
+    def routed_claim_vectors(self) -> list[tuple[str, bytes]]:
+        """(topic_id, packed vector) per active routed claim; resolve merged topic IDs after ranking."""
+        return [tuple(r) for r in self._execute(
             """SELECT c.topic_id, c.embedding FROM tt_claims c
                WHERE c.topic_id IS NOT NULL AND c.superseded=0 AND c.embedding IS NOT NULL"""
-        ).fetchall()
-        return [(self.resolve_topic_id(r["topic_id"]), _loads(r["embedding"], [])) for r in rows]
+        )]
 
     # ------------------------------------------------------------------ topics
     def insert_topic(
@@ -478,7 +495,7 @@ class TrackerStore:
                 scope,
                 _dumps(sorted(set(aliases))),
                 _dumps(sorted(set(ticket_refs))),
-                _dumps(embedding) if embedding else None,
+                pack_vector(embedding),
                 _now(),
             ),
         )
@@ -501,7 +518,7 @@ class TrackerStore:
         for col, val in (
             ("aliases", None if aliases is None else _dumps(sorted(set(aliases)))),
             ("ticket_refs", None if ticket_refs is None else _dumps(sorted(set(ticket_refs)))),
-            ("embedding", None if embedding is None else _dumps(embedding)),
+            ("embedding", pack_vector(embedding)),
             ("title", title),
             ("scope", scope),
         ):
@@ -544,11 +561,10 @@ class TrackerStore:
         rows = self._execute("SELECT * FROM tt_topics WHERE merged_into IS NULL ORDER BY created_at, id").fetchall()
         return [self._row_to_topic(r) for r in rows]
 
-    def topic_embeddings(self) -> dict[str, list[float]]:
-        rows = self._execute(
+    def topic_vectors(self) -> list[tuple[str, bytes]]:
+        return [tuple(r) for r in self._execute(
             "SELECT id, embedding FROM tt_topics WHERE merged_into IS NULL AND embedding IS NOT NULL"
-        ).fetchall()
-        return {r["id"]: _loads(r["embedding"], []) for r in rows}
+        )]
 
     def merge_topic_rows(self, keep_id: str, drop_id: str) -> None:
         self._execute("UPDATE tt_claims SET topic_id=? WHERE topic_id=?", (keep_id, drop_id))
@@ -819,18 +835,15 @@ class TrackerStore:
             scores[eid] = scores.get(eid, 0) + 2 + 1 / (1 + rank)
         return scores
 
-    def event_claim_embeddings(self, topic_id: str | None = None) -> dict[str, list[list[float]]]:
-        rows = self._execute(
+    def event_claim_vectors(self, topic_id: str | None = None) -> list[tuple[str, bytes]]:
+        """(event_id, packed vector) for every active claim backing an active event."""
+        return [tuple(r) for r in self._execute(
             """SELECT ev.event_id, c.embedding FROM tt_evidence ev
                JOIN tt_claims c ON c.id=ev.claim_id JOIN tt_events e ON e.id=ev.event_id
                WHERE e.active=1 AND c.superseded=0 AND c.embedding IS NOT NULL"""
             + (" AND e.topic_id=?" if topic_id is not None else ""),
             (topic_id,) if topic_id is not None else (),
-        ).fetchall()
-        out: dict[str, list[list[float]]] = {}
-        for r in rows:
-            out.setdefault(r["event_id"], []).append(_loads(r["embedding"], []))
-        return out
+        )]
 
     # ------------------------------------------------------------------ links
     def add_link(self, from_event: str, to_event: str, relation: str,

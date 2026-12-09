@@ -1,15 +1,18 @@
+import sys
+import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from threadtrail import ClaimDraft, Entity, Relationship, SourceRecord, Tracker
+from threadtrail import ClaimDraft, Entity, Relationship, SourceRecord, Tracker, TrackerConfig
 from threadtrail.evaluate import signature
 from threadtrail.local import SentenceTransformerEmbedder
 from threadtrail.models import ClaimKind, EntityKind, EventAction, Role
 from threadtrail.benchmark import DEFAULT_FIXTURE, benchmark
 from threadtrail.fixtures import load_fixture
+from threadtrail.text import nearest, pack_vector
 
 
 class FixtureVectors:
@@ -149,3 +152,80 @@ class RetrievalTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((result.status, result.claims), ("processed", []))
             response_format = backend.return_value.create_chat_completion.call_args.kwargs["response_format"]
             self.assertIn("claims", response_format["schema"]["properties"])
+
+    async def test_semantic_candidates_are_the_nearest_not_everything_above_a_floor(self):
+        # Trained models score unrelated text around 0.5, above any fixed floor; only the nearest are proposed.
+        offsets = {"alpha": 0.0, "bravo": 0.1, "charlie": 0.2, "delta": 0.3, "echo": 0.32}
+
+        def embed(texts):
+            return [[1.0, next(v for k, v in offsets.items() if k in t.lower())] for t in texts]
+
+        with Tracker(embedder=embed, config=TrackerConfig(semantic_top_k=2)) as tracker:
+            outcomes = {}
+            for word in offsets:
+                outcome, = (await tracker.ingest(word, claims=[ClaimDraft(word.title(), word, word)])).claims
+                outcomes[word] = outcome
+            self.assertEqual(len({o.topic_id for o in outcomes.values()}), 5)
+            claim = tracker.store.get_claim(outcomes["echo"].claim_id)
+            self.assertEqual({c.topic.id for c in tracker.topic_candidates(claim)},
+                             {outcomes["echo"].topic_id, outcomes["delta"].topic_id})
+
+    async def test_changing_the_embedder_reindexes_on_the_next_write(self):
+        class Model:
+            def __init__(self, name, vector):
+                self.model_name, self.vector, self.calls = name, vector, 0
+
+            def embed(self, texts, *, is_query=False):
+                self.calls += len(texts)
+                return [list(self.vector) for _ in texts]
+
+        with TemporaryDirectory() as tmp:
+            db = Path(tmp, "tt.sqlite")
+            with Tracker(db, embedder=Model("a", [1.0, 0.0])) as tracker:
+                first, = (await tracker.ingest("alpha", claims=[ClaimDraft("Alpha", "alpha", "alpha")])).claims
+            same = Model("a", [1.0, 0.0])
+            with Tracker(db, embedder=same) as tracker:
+                await tracker.ingest("bravo", claims=[ClaimDraft("Bravo", "bravo", "bravo")])
+            self.assertEqual(same.calls, 2)  # only the new claim and its new topic
+            with Tracker(db, embedder=Model("b", [0.0, 1.0])) as tracker:
+                await tracker.register_entity("sso", "system", "SSO")
+                self.assertEqual(tracker.store.get_claim(first.claim_id).embedding, [0.0, 1.0])
+
+    async def test_embedding_runs_off_the_event_loop_and_accepts_async_functions(self):
+        loop_thread, seen = threading.get_ident(), []
+
+        def blocking(texts):
+            seen.append(threading.get_ident())
+            return [[1.0, 0.0] for _ in texts]
+
+        async def remote(texts):
+            return [[0.0, 1.0] for _ in texts]
+
+        with Tracker(embedder=blocking) as tracker:
+            outcome, = (await tracker.ingest("alpha", claims=[ClaimDraft("Alpha", "alpha", "alpha")])).claims
+            self.assertEqual(tracker.store.get_claim(outcome.claim_id).embedding, [1.0, 0.0])
+        self.assertTrue(seen and loop_thread not in seen)
+        with Tracker(embedder=remote) as tracker:
+            outcome, = (await tracker.ingest("alpha", claims=[ClaimDraft("Alpha", "alpha", "alpha")])).claims
+            self.assertEqual(tracker.store.get_claim(outcome.claim_id).embedding, [0.0, 1.0])
+
+    async def test_vectors_are_packed_legacy_json_is_migrated_and_numpy_is_optional(self):
+        with TemporaryDirectory() as tmp:
+            db = Path(tmp, "tt.sqlite")
+            with Tracker(db, embedder=lambda texts: [[0.6, 0.8] for _ in texts]) as tracker:
+                outcome, = (await tracker.ingest("alpha", claims=[ClaimDraft("Alpha", "alpha", "alpha")])).claims
+                tracker.store.conn.execute("UPDATE tt_claims SET embedding='[1.0, 0.0]'")
+            with Tracker(db) as tracker:
+                kinds = {r[0] for r in tracker.store.conn.execute("SELECT typeof(embedding) FROM tt_claims")}
+                self.assertEqual(kinds, {"blob"})
+                self.assertEqual(tracker.store.get_claim(outcome.claim_id).embedding, [1.0, 0.0])
+
+        rows = [("a", pack_vector([1.0, 0.0])), ("a", pack_vector([0.0, 1.0])), ("b", pack_vector([0.6, 0.8])),
+                ("c", pack_vector([1.0, 0.0, 0.0]))]  # another model's width is ignored
+        fast = nearest(rows, [0.0, 1.0], 2)
+        with patch.dict(sys.modules, {"numpy": None}):
+            slow = nearest(rows, [0.0, 1.0], 2)
+        self.assertEqual([k for k, _ in fast], ["a", "b"])
+        self.assertEqual([k for k, _ in slow], ["a", "b"])
+        for (_, x), (_, y) in zip(fast, slow):
+            self.assertAlmostEqual(x, y, places=5)

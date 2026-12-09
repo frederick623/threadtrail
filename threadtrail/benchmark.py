@@ -12,7 +12,7 @@ from .llm import LLMEventJudge
 from .local import LlamaCppLLM, SentenceTransformerEmbedder
 from .ports import Embedder, JsonLLM
 from .store import TrackerStore
-from .text import cosine
+from .text import nearest
 from .tracker import Tracker
 
 DEFAULT_FIXTURE = Path(__file__).with_name("data") / "retrieval.json"
@@ -37,10 +37,9 @@ async def benchmark(fixture: Fixture, embedder: Embedder | None = None, llm: Jso
                 hit = bool(targets.intersection(store.search_ids(f"{text} {d.quote}", k)))
                 lexical += hit
                 if embedder is not None:
-                    query = embedder.embed([text], is_query=True)[0]
-                    vectors = store.event_claim_embeddings()
-                    ranked = sorted(vectors, key=lambda eid: -max(cosine(query, v) for v in vectors[eid]))
-                    found = bool(targets.intersection(ranked[:k]))
+                    query = embedder.embed([text])[0]  # the tracker compares claims symmetrically
+                    ranked = [eid for eid, _ in nearest(store.event_claim_vectors(), query, k)]
+                    found = bool(targets.intersection(ranked))
                     semantic += found
                     extra += found and not hit
             result = await tracker.ingest(item.record)
