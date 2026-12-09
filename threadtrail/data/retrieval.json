@@ -1,0 +1,29 @@
+{
+  "topics": {
+    "acme-sso": {"title": "Acme SSO", "aliases": ["Federation enablement"]},
+    "beta-sso": {"title": "Beta SSO"}
+  },
+  "records": [
+    {"source": "Teams", "item_id": "t1", "revision": 1, "recorded_at": "2025-03-01",
+     "text": "Acme SSO rollout blocked pending certificate.", "link": "https://teams.example/t1",
+     "claims": [{"subject": "Acme SSO", "assertion": "Rollout blocked pending certificate",
+       "quote": "Acme SSO rollout blocked pending certificate.", "kind": "blocker",
+       "expect": {"topic": "acme-sso", "event": "acme-cert-block"}}]},
+    {"source": "Jira", "item_id": "j1", "revision": 1, "recorded_at": "2025-03-04",
+     "text": "Acme received the certificate; SSO is unblocked.", "link": "https://jira.example/j1",
+     "claims": [{"subject": "Acme SSO", "assertion": "Certificate received; rollout unblocked",
+       "quote": "Acme received the certificate; SSO is unblocked.", "kind": "state_change",
+       "expect": {"topic": "acme-sso", "event": "acme-cert-received", "resolves": ["acme-cert-block"]}}]},
+    {"source": "Outlook", "item_id": "o1", "revision": 1, "recorded_at": "2025-03-02",
+     "text": "----- Forwarded message -----\nLogin launch cannot proceed without signing credentials.",
+     "link": "https://mail.example/o1",
+     "claims": [{"subject": "Federation enablement", "assertion": "Missing credentials prevent launch",
+       "quote": "Login launch cannot proceed without signing credentials.", "kind": "blocker",
+       "expect": {"topic": "acme-sso", "event": "acme-cert-block"}}]},
+    {"source": "Teams", "item_id": "t2", "revision": 1, "recorded_at": "2025-03-05",
+     "text": "Beta SSO rollout blocked pending certificate.", "link": "https://teams.example/t2",
+     "claims": [{"subject": "Beta SSO", "assertion": "Rollout blocked pending certificate",
+       "quote": "Beta SSO rollout blocked pending certificate.", "kind": "blocker",
+       "expect": {"topic": "beta-sso", "event": "beta-cert-block"}}]}
+  ]
+}

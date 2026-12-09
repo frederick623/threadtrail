@@ -1,82 +1,83 @@
-# ThreadTrail — Implementation Plan
+# ThreadTrail
 
-**Goal:** Turn scattered updates from Outlook, Teams, Jira, and other sources into a local, searchable record of what happened. Let users follow the same work by outcome, project, system, or person without copying events between threads.
+ThreadTrail is a local Python library for turning work updates into evidence-backed timelines. Store an event once and see it in every relevant outcome, project, system, or person view. The core uses Python 3.11+ and SQLite with FTS5. It needs no model, service, API key, or third-party runtime dependency.
 
-**Core design:** Store an event once; show it in every relevant thread. A thread is a **view over events and their relationships**, not a container an update must belong to. An embedding helps find possible connections; it is not the authoritative representation of a thread.
+## Use it in another project
 
-## 1. Scope and architecture
+In the consuming project's virtual environment, install the checkout:
 
-**Input:** Normalized records containing `source`, `item_id`, `revision`, `timestamp`, `text`, and a source link. Thread IDs, ticket references, authors, and links to quoted records are optional. Building connectors is out of scope.
+```sh
+python -m pip install /path/to/threadtrail
+```
 
-**MVP stack:**
+Use `python -m pip install -e /path/to/threadtrail` when developing both projects together. To distribute it internally, build a wheel with `python -m pip wheel --no-deps .` in this repository and make it available on your package index or via `--find-links`. A consumer can then declare `dependencies = ["threadtrail==0.1.0"]` in its `pyproject.toml`. No copying modules or modifying `sys.path` is necessary.
 
-- **SQLite** stores records, claims, entities, relationships, events, and review decisions. Use full-text search for an initial retrieval baseline.
-- **A pretrained embedding model** adds semantic retrieval when identifiers and wording differ. Generating embeddings is inference, not training; the index can be rebuilt without changing stored facts.
-- **An optional local LLM** extracts claims from prose and compares ambiguous candidates. The pipeline should also accept structured claims directly so storage, deduplication, and views can be tested without a model.
+```python
+import asyncio
+from threadtrail import ClaimDraft, ClaimKind, Entity, EntityKind, Relationship, Role, SourceRecord, Tracker
 
-No model training or external inference service is required.
 
-## 2. Data model
+async def main():
+    with Tracker("work.sqlite") as tracker:  # Tracker() uses an in-memory database
+        await tracker.register_entity(Entity("sso", EntityKind.SYSTEM, "Single sign-on"))
+        record = SourceRecord.from_mapping({
+            "source": "Teams", "item_id": "42", "revision": "1", "timestamp": "2025-03-01T10:00:00Z",
+            "text": "The Acme rollout is blocked pending a certificate.",
+            "link": "https://teams.example/messages/42",
+        })
+        await tracker.ingest(record, claims=[ClaimDraft(
+            subject="Enable SSO for Acme", assertion="Waiting for certificate",
+            quote=record.text, kind=ClaimKind.BLOCKER, event_key="acme-sso:missing-cert",
+            relationships=(Relationship(Role.AFFECTS_SYSTEM, "sso"),),
+        )])
+        report = tracker.entity_view("sso")
+        print(report.timeline[0].text, report.timeline[0].evidence[0].link)
+        print(tracker.search("certificate")[0].id)  # same event as report.timeline[0].event_id
 
-| Object | Purpose |
-|---|---|
-| **Source revision** | Immutable version of an input, keyed by `(source, item_id, revision)`. Retain its text, timestamp, and link. |
-| **Claim** | One assertion from one revision, with an exact supporting quote, scope, effective time if known, and modality such as *planned* or *reported complete*. |
-| **Entity** | A project, system, person, or outcome with a stable ID, aliases, and optional external identifiers. Model an outcome explicitly when it has its own progress, such as “Enable SSO for Acme.” |
-| **Relationship** | A typed link such as `event affects system`, `event concerns project`, or `person owns project`. Record the evidence for the link; preserve effective dates when relevant. |
-| **Event** | A distinct milestone, blocker, decision, or state change supported by one or more claims. Keep evidence attached to the specific details it supports. |
-| **Thread view** | A saved query over events and relationships. It stores the selection rule, not copies of matching events. |
-| **Review decision** | A recorded resolution for ambiguous identities, event matches, or conflicting assertions. |
 
-**Important distinction:** “Maya reported a blocker,” “Maya is assigned to resolve it,” and “Maya owns the project” are different relationships. A person view should say *why* an event appears rather than treating every mention as ownership.
+if __name__ == "__main__":
+    asyncio.run(main())
+```
 
-## 3. Processing pipeline
+In an async host, `await tracker.ingest(...)` directly. Keep one tracker per writer. `Tracker` also accepts a `Path`, `TrackerStore`, or `sqlite3.Connection`. A caller-owned connection stays open, keeps its row factory, and retains control of its transaction; ThreadTrail uses `tt_` tables and savepoints.
 
-| Step | Implementation |
-|---|---|
-| **1. Ingest** | Skip a revision already processed successfully. Commit its claims, event updates, and processing status together so retries are safe. |
-| **2. Extract** | Split the record into independently trackable claims. Allow zero claims for chatter. Validate supporting quotes against the input, preserve uncertainty, and distinguish when something happened from when it was reported. |
-| **3. Resolve entities** | Match stable IDs first, then aliases and contextual evidence. A claim may link to several entities. Leave ambiguous links unresolved rather than merging two people or projects because their names are similar. |
-| **4. Retrieve event candidates** | Combine exact references, entity links, text search, and optional embedding similarity. Source-thread membership is a hint, not a boundary: a duplicate may arrive through another project or person view. |
-| **5. Reconcile** | Compare the claim with candidate events using subject, action, scope, time, and modality. Apply the decision rules below. Do not merge on a similarity score alone. |
-| **6. Refresh views** | Recompute affected views from events and supported relationships. On source edits, supersede the old evidence and reassess affected facts; do not remove an event still supported by another source. |
+## Ingestion and views
 
-### Event reconciliation rules
+- **Records and claims:** `SourceRecord` calls the report timestamp `recorded_at`; `from_mapping` also accepts `timestamp`. Supply the source URL for clickable citations. An optional author or quoted-record reference is source context, not proof of a person's role. Pass `claims=[]` for chatter. A draft's `quote` must be a verbatim substring; invalid quotes are returned in `IngestResult.rejected`. A claim's optional `effective_at` is distinct from the report time.
+- **Event identity:** Structured inputs can give paraphrases the same canonical subject and assertion, or use a stable, globally scoped `event_key` for **one fact**, not a whole ticket. `detail` adds separately cited information. Use distinct keys for distinct milestones; `resolves=("acme-sso:missing-cert",)` or `conflicts_with=(...)` refers to other fact keys, even when the target arrives later. A forward adds provenance, not independent confirmation. Replaying a revision is a no-op; an edit withdraws only the evidence it supersedes.
+- **Entity views:** Register stable entity IDs, optionally with `aliases` and `external_ids`. Add `CONCERNS_OUTCOME`, `CONCERNS_PROJECT`, `AFFECTS_SYSTEM`, `REPORTED_BY`, or `ASSIGNED_TO` relationships to a claim. Use `Relationship(Role.TRACKS_OUTCOME, outcome_id, subject=project_id)` and `Relationship(Role.OWNS_PROJECT, project_id, subject=person_id)` only when the quote supports those facts. `valid_from` is inclusive and `valid_to` exclusive. Ambiguous names go to review, not the closest match.
+- **Progress:** `tracker.view(outcome_id)` returns one outcome's current state, last change, blockers, next action, conflicts, and timeline. `tracker.entity_view(entity_id, role=...)` returns a deduplicated timeline plus progress `groups` keyed by outcome ID. Each assertion's `reasons` explains the selection with evidence. `await tracker.save_view("maya-reports", maya_id, role=Role.REPORTED_BY)` persists just the filter; `tracker.saved_view("maya-reports")` reruns it against current facts.
+- **Review:** `tracker.reviews()` lists open topic, entity, and uncertain-event matches. Use `resolve_review`, `resolve_entity_review`, or `resolve_event_review` for the corresponding stage. An uncertain event stays separate until reviewed. `split_claim`, `merge_events`, `correct_role`, and `resolve_conflict` are async corrections; use the claim, event, relationship, or conflict ID returned in the view. Review decisions and corrections survive reopening the database.
 
-| Decision | Example | Result |
-|---|---|---|
-| **Duplicate** | “Build 42 passed QA” and “QA signed off on build 42” | One event, two evidence links. No change to the progress date. |
-| **Enrichment** | A follow-up names the reviewer for that sign-off | Add the reviewer with its own evidence; do not create another sign-off. |
-| **New event** | “Build 42 deployed to staging” after QA sign-off | Append the deployment. Preserve the QA milestone. |
-| **Conflict** | Two reports disagree about whether the same deployment reached production | Check scope and effective time. If still incompatible, retain both assertions and surface the disagreement. |
-| **Uncertain match** | Two certificate blockers sound alike, but the customer is unidentified in one | Keep them separate pending review. |
+## Optional local models
 
-## 4. Thread and progress views
+The default path uses exact identifiers, entity links, and SQLite full-text search. Retrieval proposes candidates across outcomes; similarity alone does not merge them. For semantic candidates, install the `embeddings` extra and supply a **local model directory**. For prose extraction and comparison, install the `llm` extra and supply an instruction-tuned **local GGUF file**.
 
-Start with four useful queries:
+```sh
+python -m pip install '/path/to/threadtrail[embeddings,llm]'
+```
 
-| View | Selection rule |
-|---|---|
-| **Outcome** | Events advancing or blocking a particular outcome |
-| **Project** | Events explicitly linked to the project or to its tracked outcomes |
-| **System** | Events affecting the system, across projects |
-| **Person** | Events filtered by a selected role: reported by, assigned to, or associated through project ownership |
+```python
+from threadtrail import LlamaCppLLM, SentenceTransformerEmbedder, Tracker
 
-Show a timeline and, where supported, **current state, last meaningful change, open blockers, and next action**. For broad person or system views, group progress by outcome rather than inventing a single overall status. Link each summary assertion to evidence. A newly imported copy of an old update must not make the work appear to have advanced today.
+with Tracker.with_llm(
+    "work.sqlite", LlamaCppLLM("/models/instruct.gguf"),
+    embedder=SentenceTransformerEmbedder("/models/sentence-transformer"),
+) as tracker:
+    ...  # in your async pipeline: await tracker.ingest(record)
+```
 
-## 5. Delivery milestones
+No weights are bundled or fetched on import. The two adapters are independent; structured claims work with just an embedder, and prose works without embeddings. Existing hosts can inject their own `JsonLLM`, `Embedder`, `ClaimExtractor`, `TopicJudge`, or `EventJudge`. `HashingEmbedder` remains available as a lexical alternative, not a pretrained model. After changing embedding models, `await tracker.rebuild_embeddings()` refreshes the derived index without changing facts or review decisions.
 
-- [ ] **M1 — Prove the data model.** Load hand-authored events into SQLite. Demonstrate that one blocker appears in project, system, and person views under the same event ID, with the correct role in each.
-- [ ] **M2 — Add ingestion and exact matching.** Support revision-safe processing, source links, explicit entity IDs, and structured claims. Test retries and edits before introducing fuzzy matching.
-- [ ] **M3 — Add prose extraction and semantic retrieval.** Run pretrained models locally. Use a labeled fixture set to check whether embeddings find paraphrases missed by text search and whether LLM comparison incorrectly merges distinct events.
-- [ ] **M4 — Add progress and review.** Surface unresolved matches and conflicts. Allow a reviewer to split a false merge, merge duplicates, or correct a role, then rebuild affected views from the corrected records.
+## Plan and evaluation
 
-## 6. MVP acceptance test
+[plans.md](plans.md) defines the milestones and acceptance scenario. `python -m unittest discover` exercises late forwards, retries, edits, group and role selection, corrections, and an offline installation into a separate consumer environment.
 
-Use one scenario end to end:
+Run the labeled fixture with `python -m threadtrail.benchmark` for the no-model baseline. To measure your models, run:
 
-1. **Teams:** Maya reports that the Acme SSO rollout is blocked pending a certificate.
-2. **Outlook:** A colleague forwards the same update using different wording.
-3. **Jira:** A later update confirms that the certificate was received and the blocker is resolved.
+```sh
+python -m threadtrail.benchmark --top-k 1 \
+    --embedding-model /models/sentence-transformer --llm-model /models/instruct.gguf
+```
 
-**Pass criteria:** Teams and Outlook support one blocker event. Jira contributes a distinct resolution event rather than overwriting the blocker. The Acme project view and SSO system view show the same two-event history. Maya’s *reported by* view shows her report, but the system does not infer that she owns the rollout. Importing the older email last does not reopen the blocker, and replaying all three records creates no new events. Every displayed progress claim links back to its source.
+The report separates FTS hits from embedding-only hits and counts false event merges and missed duplicates. It uses labeled extraction and outcome routing to isolate retrieval and event comparison. Without `--llm-model`, comparison uses the fixture oracle; its scores are **not** LLM quality measurements.
