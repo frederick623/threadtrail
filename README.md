@@ -1,74 +1,82 @@
-# threadtrail
+# ThreadTrail — Implementation Plan
 
-# Implementation Plan: Cross-Source Topic & Progress Tracker
+**Goal:** Turn scattered updates from Outlook, Teams, Jira, and other sources into a local, searchable record of what happened. Let users follow the same work by outcome, project, system, or person without copying events between threads.
 
-**Suggested filename:** `plans.md`
+**Core design:** Store an event once; show it in every relevant thread. A thread is a **view over events and their relationships**, not a container an update must belong to. An embedding helps find possible connections; it is not the authoritative representation of a thread.
 
-## Goal and scope
+## 1. Scope and architecture
 
-Turn normalized Outlook, Teams, Jira, and similar records into a progress view organized by **outcome**, not by source or thread. A user should be able to open a topic such as “Ship SSO for Acme” and see what changed, what is blocked, what happens next, and which records support those statements.
+**Input:** Normalized records containing `source`, `item_id`, `revision`, `timestamp`, `text`, and a source link. Thread IDs, ticket references, authors, and links to quoted records are optional. Building connectors is out of scope.
 
-**Input assumption:** Each record includes its text, source, stable item ID, revision, timestamp, and source link. Thread IDs and ticket references are optional. Connectors and ingestion are out of scope.
+**MVP stack:**
 
-**Key design decision:** Topic assignment and deduplication are separate decisions. First ask, “Which outcome does this claim update?” Then ask, “What does it add to what we already know?”
+- **SQLite** stores records, claims, entities, relationships, events, and review decisions. Use full-text search for an initial retrieval baseline.
+- **A pretrained embedding model** adds semantic retrieval when identifiers and wording differ. Generating embeddings is inference, not training; the index can be rebuilt without changing stored facts.
+- **An optional local LLM** extracts claims from prose and compares ambiguous candidates. The pipeline should also accept structured claims directly so storage, deduplication, and views can be tested without a model.
 
-## Data model
+No model training or external inference service is required.
 
-| Entity | Purpose | Key fields |
-|---|---|---|
-| Source revision | Identify a specific version of an input | Source, item ID, revision, recorded time, thread ID, link |
-| Claim | Capture one assertion from that revision | Subject, assertion, scope, effective time if known, certainty, supporting quote |
-| Topic | Define an independently trackable outcome | Title, scope, aliases, ticket references |
-| Event | Represent a milestone, blocker, decision, or state change within a topic | Topic ID, assertion, scope, effective time, supporting claim IDs |
-| Review item | Preserve a decision that cannot safely be automated | Claim ID, candidate topics or events, reason, resolution |
+## 2. Data model
 
-## Implementation milestones
-
-### 1. Establish replay-safe storage and a test set
-
-- [ ] Store source revisions under a unique `(source, item_id, revision)` key. Process each revision transactionally so a retry after partial failure cannot double-count events.
-- [ ] Create a labeled fixture set covering cross-source paraphrases, multi-topic messages, edited records, quoted updates, and changes of state.
-- [ ] Label expected **topic assignment** separately from expected **event relationship** so failures can be diagnosed independently.
-
-### 2. Extract atomic claims
-
-- [ ] Use an LLM with a structured output schema to split each record into independently trackable claims. Allow zero claims for acknowledgments or unrelated chatter.
-- [ ] Require an exact supporting quote for each claim and validate it against the input. Leave unknown fields unset.
-- [ ] Distinguish plans from reported outcomes. Store effective time separately from message time; a forwarded email may describe an older event.
-
-**Acceptance example:** “QA passed, but rollout is waiting on Acme’s certificate” produces a milestone and a blocker. It does not produce a deployment event.
-
-### 3. Assign each claim to a topic
-
-- [ ] Retrieve candidates using the union of exact ticket or alias matches, semantic search over topic descriptions, and prior thread associations.
-- [ ] Ask the LLM which candidate outcome the claim **directly updates**. Return `existing_topic`, `new_topic`, or `ambiguous`, with a short reason.
-- [ ] Route claims individually rather than assigning the entire message to one topic. Queue ambiguous matches for review instead of forcing the nearest match.
-
-**Acceptance example:** A Teams post reporting progress on Acme SSO and asking about an unrelated billing migration does not merge the two topics.
-
-### 4. Reconcile claims against topic events
-
-Use similarity to retrieve candidate events, then compare their subject, scope, effective time, and certainty before changing stored state.
-
-| Decision | Action |
+| Object | Purpose |
 |---|---|
-| `duplicate` | Attach the new source evidence to the existing event. Do not advance the last meaningful change. |
-| `enrichment` | Add only the new detail and link it to the claim that supports it. |
-| `new_event` | Append a distinct milestone or state change. Preserve prior events. |
-| `conflict` | Retain both assertions and flag the disagreement unless scope or timing resolves it. |
+| **Source revision** | Immutable version of an input, keyed by `(source, item_id, revision)`. Retain its text, timestamp, and link. |
+| **Claim** | One assertion from one revision, with an exact supporting quote, scope, effective time if known, and modality such as *planned* or *reported complete*. |
+| **Entity** | A project, system, person, or outcome with a stable ID, aliases, and optional external identifiers. Model an outcome explicitly when it has its own progress, such as “Enable SSO for Acme.” |
+| **Relationship** | A typed link such as `event affects system`, `event concerns project`, or `person owns project`. Record the evidence for the link; preserve effective dates when relevant. |
+| **Event** | A distinct milestone, blocker, decision, or state change supported by one or more claims. Keep evidence attached to the specific details it supports. |
+| **Thread view** | A saved query over events and relationships. It stores the selection rule, not copies of matching events. |
+| **Review decision** | A recorded resolution for ambiguous identities, event matches, or conflicting assertions. |
 
-- [ ] Treat a forwarded or quoted copy as additional provenance, not independent confirmation.
-- [ ] When an edited source removes or corrects a claim, mark the old evidence as superseded and recompute affected events. Preserve the revision history.
+**Important distinction:** “Maya reported a blocker,” “Maya is assigned to resolve it,” and “Maya owns the project” are different relationships. A person view should say *why* an event appears rather than treating every mention as ownership.
 
-**Acceptance example:** “Build 42 passed QA” in Jira and “QA signed off on build 42” in Teams produce one event with two links. “Build 42 deployed to staging” produces a second event.
+## 3. Processing pipeline
 
-### 5. Generate and evaluate the progress view
+| Step | Implementation |
+|---|---|
+| **1. Ingest** | Skip a revision already processed successfully. Commit its claims, event updates, and processing status together so retries are safe. |
+| **2. Extract** | Split the record into independently trackable claims. Allow zero claims for chatter. Validate supporting quotes against the input, preserve uncertainty, and distinguish when something happened from when it was reported. |
+| **3. Resolve entities** | Match stable IDs first, then aliases and contextual evidence. A claim may link to several entities. Leave ambiguous links unresolved rather than merging two people or projects because their names are similar. |
+| **4. Retrieve event candidates** | Combine exact references, entity links, text search, and optional embedding similarity. Source-thread membership is a hint, not a boundary: a duplicate may arrive through another project or person view. |
+| **5. Reconcile** | Compare the claim with candidate events using subject, action, scope, time, and modality. Apply the decision rules below. Do not merge on a similarity score alone. |
+| **6. Refresh views** | Recompute affected views from events and supported relationships. On source edits, supersede the old evidence and reassess affected facts; do not remove an event still supported by another source. |
 
-- [ ] Derive **current state, last meaningful change, blockers, next action, and unresolved conflicts** from stored events. Link each displayed assertion to its evidence; show “unknown” rather than inventing a next action.
-- [ ] Order changes by effective time when known. An old email imported today must not overwrite a newer confirmed state solely because it was processed last.
-- [ ] Support reviewer corrections for topic assignment, false merges, and missed duplicates. Rebuild affected views from corrected events rather than patching summary text.
-- [ ] Evaluate topic routing accuracy, false event merges, missed duplicates, and review volume separately. Prioritize preventing false merges: two visible copies are easier to correct than a silently lost milestone.
+### Event reconciliation rules
 
-## MVP definition of done
+| Decision | Example | Result |
+|---|---|---|
+| **Duplicate** | “Build 42 passed QA” and “QA signed off on build 42” | One event, two evidence links. No change to the progress date. |
+| **Enrichment** | A follow-up names the reviewer for that sign-off | Add the reviewer with its own evidence; do not create another sign-off. |
+| **New event** | “Build 42 deployed to staging” after QA sign-off | Append the deployment. Preserve the QA milestone. |
+| **Conflict** | Two reports disagree about whether the same deployment reached production | Check scope and effective time. If still incompatible, retain both assertions and surface the disagreement. |
+| **Uncertain match** | Two certificate blockers sound alike, but the customer is unidentified in one | Keep them separate pending review. |
 
-Run a fixed set of normalized records through the pipeline, inspect the resulting topic views, then replay the same records in a different arrival order. The fixture passes when distinct outcomes remain separate, paraphrases share one event, genuine state changes remain visible, and every displayed progress assertion traces back to a source quote. Replaying records must not create new events or change a topic’s status.
+## 4. Thread and progress views
+
+Start with four useful queries:
+
+| View | Selection rule |
+|---|---|
+| **Outcome** | Events advancing or blocking a particular outcome |
+| **Project** | Events explicitly linked to the project or to its tracked outcomes |
+| **System** | Events affecting the system, across projects |
+| **Person** | Events filtered by a selected role: reported by, assigned to, or associated through project ownership |
+
+Show a timeline and, where supported, **current state, last meaningful change, open blockers, and next action**. For broad person or system views, group progress by outcome rather than inventing a single overall status. Link each summary assertion to evidence. A newly imported copy of an old update must not make the work appear to have advanced today.
+
+## 5. Delivery milestones
+
+- [ ] **M1 — Prove the data model.** Load hand-authored events into SQLite. Demonstrate that one blocker appears in project, system, and person views under the same event ID, with the correct role in each.
+- [ ] **M2 — Add ingestion and exact matching.** Support revision-safe processing, source links, explicit entity IDs, and structured claims. Test retries and edits before introducing fuzzy matching.
+- [ ] **M3 — Add prose extraction and semantic retrieval.** Run pretrained models locally. Use a labeled fixture set to check whether embeddings find paraphrases missed by text search and whether LLM comparison incorrectly merges distinct events.
+- [ ] **M4 — Add progress and review.** Surface unresolved matches and conflicts. Allow a reviewer to split a false merge, merge duplicates, or correct a role, then rebuild affected views from the corrected records.
+
+## 6. MVP acceptance test
+
+Use one scenario end to end:
+
+1. **Teams:** Maya reports that the Acme SSO rollout is blocked pending a certificate.
+2. **Outlook:** A colleague forwards the same update using different wording.
+3. **Jira:** A later update confirms that the certificate was received and the blocker is resolved.
+
+**Pass criteria:** Teams and Outlook support one blocker event. Jira contributes a distinct resolution event rather than overwriting the blocker. The Acme project view and SSO system view show the same two-event history. Maya’s *reported by* view shows her report, but the system does not infer that she owns the rollout. Importing the older email last does not reopen the blocker, and replaying all three records creates no new events. Every displayed progress claim links back to its source.
