@@ -67,6 +67,17 @@ def split_quoted(text: str) -> tuple[str, str, str]:
     return "\n".join(own), "\n".join(quoted), "\n".join(forwarded)
 
 
+def locate_quote(quote: str, text: str) -> str | None:
+    """The verbatim span of `text` that `quote` cites, tolerating only whitespace and typographic differences."""
+    if not quote or not quote.strip():
+        return None
+    if quote in text:
+        return quote
+    pattern = r"\s+".join(re.escape(token) for token in quote.translate(_QUOTE_CHARS).split())
+    match = re.search(pattern, text.translate(_QUOTE_CHARS))  # one-to-one translation keeps offsets aligned
+    return text[match.start() : match.end()] if match else None
+
+
 def quote_in_text(quote: str, text: str) -> bool:
     return bool(quote and quote.strip()) and quote in text
 

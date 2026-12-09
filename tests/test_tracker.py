@@ -1,13 +1,13 @@
+import json
 import sqlite3
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from threadtrail import (
-    Attribution, ClaimDraft, ClaimKind, Entity, EntityKind, EventAction, Modality, Relationship, Role,
-    SourceRecord, Tracker, TrackerStore,
-)
+from threadtrail import ClaimDraft, Entity, Relationship, SourceRecord, Tracker
+from threadtrail.models import Attribution, ClaimKind, EntityKind, EventAction, Modality, Role
+from threadtrail.store import TrackerStore
 
 
 class TrackerTests(unittest.IsolatedAsyncioTestCase):
@@ -213,3 +213,61 @@ class TrackerTests(unittest.IsolatedAsyncioTestCase):
         conn.rollback()
         self.assertEqual(conn.execute("SELECT count(*) FROM host_data").fetchone(), (0,))
         self.assertFalse(conn.execute("SELECT 1 FROM sqlite_master WHERE name='tt_records'").fetchone())
+
+
+def scripted_llm(messages):
+    """Stands in for a chat model: answers each pipeline stage from the prompt alone."""
+    user = messages[-1]["content"]
+    if "<record>" in user:
+        text = user.split("<record>\n")[1].split("\n</record>")[0]
+        blocked = "received" not in text
+        claim = {"subject": "Enable Acme SSO", "assertion": "Waiting for certificate" if blocked else "Certificate received",
+                 "quote": " ".join(text.split()).replace("'", "\u2019"), "kind": "blocker" if blocked else "state_change",
+                 "modality": "reported", "relationships": [
+                     {"role": "affects_system", "target": "SSO"}, {"role": "concerns_outcome", "target": "Acme rollout"},
+                     *([{"role": "reported_by", "target": "Maya"}] if "Maya" in text else [])]}
+        return f"Here you go:\n```json\n{json.dumps({'claims': [claim]})}\n```"
+    if "<topics>" in user:
+        if '"key": "T1"' in user:
+            return {"action": "existing_topic", "topic": "T1", "reason": "same outcome"}
+        return {"action": "new_topic", "title": "Enable Acme SSO", "reason": "first mention"}
+    if '"assertion": "Certificate received"' in user.split("<events>")[0]:
+        return {"action": "new_event", "resolves": ["E1"], "reason": "unblocks"}
+    return {"action": "duplicate", "event": "E1", "reason": "same blocker"}
+
+
+class PlainTextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_text_and_a_model_are_all_a_caller_supplies(self):
+        with Tracker(llm=scripted_llm, embedder=lambda texts: [[1.0, 0.0] for _ in texts]) as tracker:
+            report = "Maya reports:\nAcme SSO is blocked, it's pending a certificate."
+            first = await tracker.ingest(report, source="teams", timestamp="2025-03-01", link="https://teams.example/1")
+            copy = await tracker.ingest("FYI Acme SSO is blocked pending a certificate.", source="outlook",
+                                        timestamp="2025-03-02")
+            await tracker.ingest("Acme received the certificate.", source="jira", timestamp="2025-03-04")
+            self.assertEqual(first.rejected, [])
+            blocker = first.claims[0].event_id
+            self.assertEqual((copy.claims[0].event_id, copy.claims[0].event_action), (blocker, "duplicate"))
+            self.assertEqual((await tracker.ingest(report, source="teams")).status, "skipped")
+
+            topic, = tracker.topics()
+            view = tracker.view("Enable Acme SSO")
+            self.assertEqual((view.topic.id, view.blockers, len(view.timeline)), (topic.id, [], 2))
+            self.assertEqual(view.current_state.text, "Certificate received")
+            evidence = view.timeline[0].evidence[0]
+            self.assertEqual((evidence.quote, evidence.link), (report, "https://teams.example/1"))
+            # Names met in the text need no registration, and an unknown outcome name is routed, not parked.
+            self.assertEqual(len(tracker.entity_view("sso").timeline), 2)
+            self.assertEqual([a.event_id for a in tracker.entity_view("Maya", role="reported_by").timeline], [blocker])
+            self.assertEqual(tracker.reviews(), [])
+
+    async def test_prose_without_a_model_and_misplaced_details_are_refused(self):
+        with Tracker() as tracker:
+            with self.assertRaisesRegex(ValueError, "llm="):
+                await tracker.ingest("Deployed.")
+            with self.assertRaises(TypeError):
+                await tracker.ingest(SourceRecord("mail", "1", "1", "2025-01-01", "Deployed."), source="chat", claims=[])
+            await tracker.register_entity("pay", "system", "Payments", aliases=["billing"])
+            await tracker.register_entity("billing", "person", "Billing Bot")
+            result = await tracker.ingest("Deployed.", claims=[ClaimDraft(
+                "Release", "Deployed", "Deployed.", "milestone", relationships=[("affects_system", "billing")])])
+            self.assertEqual(tracker.entity_view("pay").timeline[0].event_id, result.claims[0].event_id)

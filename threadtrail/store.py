@@ -998,9 +998,7 @@ class TrackerStore:
 
     def entity_candidates(self, ref: str, kind: EntityKind) -> list[str]:
         exact = self.get_entity(ref)
-        if exact:
-            if exact.kind != kind:
-                return []
+        if exact and exact.kind == kind:
             return [self.resolve_topic_id(ref) if kind == EntityKind.OUTCOME else ref]
         rows = self._execute("""SELECT e.* FROM tt_entities e LEFT JOIN tt_topics t ON t.id=e.id
                                 WHERE e.kind=? AND t.merged_into IS NULL ORDER BY e.id""", (kind,))
@@ -1013,13 +1011,41 @@ class TrackerStore:
                 aliases.append(entity.id)
         return external or aliases
 
-    def add_relationships(self, claim: Claim, edges: Iterable[Relationship]) -> None:
+    def find_entity(self, ref: str) -> Entity | None:
+        """Look up by ID, else by the one entity carrying that external ID, name or alias."""
+        exact = self.get_entity(self.resolve_topic_id(ref))
+        if exact:
+            return exact
+        ids = sorted({i for kind in EntityKind for i in self.entity_candidates(ref, kind)})
+        if len(ids) > 1:
+            raise ValueError(f"{ref!r} matches several entities; use one of the IDs {ids}")
+        return self.get_entity(ids[0]) if ids else None
+
+    def create_entity(self, name: str, kind: EntityKind) -> str:
+        """Register a name seen for the first time under a readable, unused ID."""
+        slug = re.sub(r"\W+", "-", name.casefold()).strip("-") or str(kind)
+        entity_id = next(i for i in (slug, f"{kind}-{slug}", f"{slug}-{_new_id()[:8]}") if not self.get_entity(i))
+        self.put_entity(Entity(entity_id, kind, name.strip()))
+        return entity_id
+
+    def add_relationships(self, claim: Claim, edges: Iterable[Relationship], *, create_missing: bool = False) -> None:
+        """Resolve each edge. A reference matching several entities goes to review; one matching none is a new
+        entity when `create_missing`, except an unknown outcome, which is left to topic routing."""
         endpoints = []
         known: set[str] = set()
+
+        def candidates(ref: str, kind: EntityKind) -> list[str]:
+            ids = self.entity_candidates(ref, kind)
+            if not ids and create_missing and kind != EntityKind.OUTCOME and ref.strip():
+                ids = [self.create_entity(ref, kind)]
+            return ids
+
         for edge in edges:
             subject_kind, target_kind = ENDPOINTS[edge.role]
-            targets = self.entity_candidates(edge.target, target_kind)
-            subjects = self.entity_candidates(edge.subject, subject_kind) if subject_kind and edge.subject else []
+            targets = candidates(edge.target, target_kind)
+            if not targets and create_missing and edge.role == Role.CONCERNS_OUTCOME:
+                continue
+            subjects = candidates(edge.subject, subject_kind) if subject_kind and edge.subject else []
             for matches in (targets, subjects):
                 if len(matches) == 1:
                     known.add(matches[0])

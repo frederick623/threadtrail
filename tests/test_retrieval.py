@@ -4,10 +4,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from threadtrail import (
-    ClaimDraft, ClaimKind, Entity, EntityKind, EventAction, LlamaCppLLM, Relationship, Role,
-    SentenceTransformerEmbedder, SourceRecord, Tracker, signature,
-)
+from threadtrail import ClaimDraft, Entity, Relationship, SourceRecord, Tracker
+from threadtrail.evaluate import signature
+from threadtrail.local import SentenceTransformerEmbedder
+from threadtrail.models import ClaimKind, EntityKind, EventAction, Role
 from threadtrail.benchmark import DEFAULT_FIXTURE, benchmark
 from threadtrail.fixtures import load_fixture
 
@@ -144,9 +144,8 @@ class RetrievalTests(unittest.IsolatedAsyncioTestCase):
                 embedder = SentenceTransformerEmbedder(models)
                 self.assertEqual(embedder.embed(["text"]), [[1., 0.]])
                 encoder.assert_called_once_with(models, local_files_only=True, trust_remote_code=False)
-                with Tracker.with_llm(":memory:", LlamaCppLLM(gguf)) as tracker:
-                    rec = SourceRecord("chat", "1", "1", "2025-01-01", "Thanks!")
-                    result = await tracker.ingest(rec)
+                with Tracker(llm=gguf, embedder=models) as tracker:
+                    result = await tracker.ingest("Thanks!")
                     self.assertEqual((result.status, result.claims), ("processed", []))
             response_format = backend.return_value.create_chat_completion.call_args.kwargs["response_format"]
             self.assertIn("claims", response_format["schema"]["properties"])

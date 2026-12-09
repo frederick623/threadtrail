@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
+from .adapters import as_embedder, as_llm
 from .llm import LLMClaimExtractor, LLMEventJudge, LLMTopicJudge
 from .matching import ExactEventJudge, ExactTopicJudge, different_context, different_occurrences
 from .models import (
@@ -41,6 +43,7 @@ from .text import (
     cosine,
     detect_attribution,
     find_ticket_refs,
+    locate_quote,
     normalize_for_match,
 )
 from .view import ProgressView, ThreadView, build_thread_view, build_view, validate_view_role
@@ -54,29 +57,45 @@ class TrackerConfig:
     recent_events_per_candidate: int = 3
     ticket_pattern: str = DEFAULT_TICKET_PATTERN
     learn_ticket_refs: bool = True
+    # A person, system or project named for the first time becomes an entity; ambiguous names still go to review.
+    auto_register_entities: bool = True
 
 
 class Tracker:
-    """Turns normalized records into outcome-centred topics with evidence-backed events."""
+    """Turns work updates into outcome-centred topics with evidence-backed events.
+
+    `Tracker(db, llm=..., embedder=...)` then `await tracker.ingest(text)` is the whole write path.
+
+    - `db`: a SQLite path, an open `sqlite3.Connection`, or nothing for an in-memory database.
+    - `llm`: reads prose and compares facts. A client with `complete_json`, a `fn(messages) -> str` (sync or
+      async, chat-style role/content dicts in, JSON text out), or the path of a local GGUF file.
+    - `embedder`: optional semantic retrieval. A client with `embed`, a `fn(texts) -> vectors`, or the path of a
+      local Sentence Transformers directory.
+
+    `extractor`, `topic_judge` and `event_judge` replace single pipeline stages and are rarely needed.
+    """
 
     def __init__(
         self,
-        store: TrackerStore | str | Path | sqlite3.Connection | None = None,
+        db: TrackerStore | str | Path | sqlite3.Connection | None = None,
         *,
+        llm: JsonLLM | Callable[[list[dict[str, str]]], Any] | str | Path | None = None,
+        embedder: Embedder | Callable[[list[str]], Any] | str | Path | None = None,
+        config: TrackerConfig | None = None,
         extractor: ClaimExtractor | None = None,
         topic_judge: TopicJudge | None = None,
         event_judge: EventJudge | None = None,
-        embedder: Embedder | None = None,
-        config: TrackerConfig | None = None,
     ) -> None:
-        self._owns_store = not isinstance(store, TrackerStore)
-        self.store = store if isinstance(store, TrackerStore) else TrackerStore(store if store is not None else ":memory:")
-        self.extractor = extractor
-        self.topic_judge = topic_judge or ExactTopicJudge()
-        self.event_judge = event_judge or ExactEventJudge()
-        self.embedder = embedder
+        client = as_llm(llm)
+        self.embedder = as_embedder(embedder)
+        self.extractor = extractor or (LLMClaimExtractor(client) if client else None)
+        self.topic_judge = topic_judge or (LLMTopicJudge(client) if client else ExactTopicJudge())
+        self.event_judge = event_judge or (LLMEventJudge(client) if client else ExactEventJudge())
         self.config = config or TrackerConfig()
         self._lock = asyncio.Lock()
+        # Open the database last so a model that fails to load does not leak a connection.
+        self._owns_store = not isinstance(db, TrackerStore)
+        self.store = db if isinstance(db, TrackerStore) else TrackerStore(db if db is not None else ":memory:")
 
     def __enter__(self) -> Tracker:
         return self
@@ -88,29 +107,38 @@ class Tracker:
         if self._owns_store:
             self.store.close()
 
-    @classmethod
-    def with_llm(
-        cls,
-        store: TrackerStore | str | Path | sqlite3.Connection,
-        llm: JsonLLM,
-        *,
-        embedder: Embedder | None = None,
-        config: TrackerConfig | None = None,
-        extract_task: str = "extract",
-        judge_task: str = "classify",
-    ) -> Tracker:
-        return cls(
-            store,
-            extractor=LLMClaimExtractor(llm, task=extract_task),
-            topic_judge=LLMTopicJudge(llm, task=judge_task),
-            event_judge=LLMEventJudge(llm, task=judge_task),
-            embedder=embedder,
-            config=config,
-        )
-
     # ================================================================== ingestion
-    async def ingest(self, record: SourceRecord, *, claims: Iterable[ClaimDraft] | None = None) -> IngestResult:
-        """Ingest structured claims (including []) or call the configured extractor, atomically."""
+    async def ingest(
+        self,
+        content: str | SourceRecord | Mapping[str, Any],
+        *,
+        source: str | None = None,
+        item_id: str | None = None,
+        revision: str | int | None = None,
+        timestamp: str | datetime | None = None,
+        link: str | None = None,
+        thread_id: str | None = None,
+        author: str | None = None,
+        claims: Iterable[ClaimDraft] | None = None,
+    ) -> IngestResult:
+        """Ingest one update atomically; replaying it is a no-op.
+
+        `content` is normally the text itself. The keyword details are optional: `source` and `link` make
+        citations useful, `timestamp` says when it was reported (default: now), and `item_id` with a higher
+        `revision` marks an edit of something ingested before. Without an `item_id` the text identifies itself.
+        A `SourceRecord` or an equivalent mapping is accepted in place of text. `claims` supplies structured
+        claims instead of asking the LLM; `claims=[]` records chatter.
+        """
+        details = {k: v for k, v in (("source", source), ("item_id", item_id), ("revision", revision),
+                                     ("timestamp", timestamp), ("link", link), ("thread_id", thread_id),
+                                     ("author", author)) if v is not None}
+        if isinstance(content, str):
+            record = SourceRecord.from_text(content, **details)
+        elif details:
+            raise TypeError(f"{', '.join(details)} can only accompany plain text; set them on the record instead.")
+        else:
+            record = content if isinstance(content, SourceRecord) else SourceRecord.from_mapping(content)
+
         async with self._lock:
             if self.store.has_revision(*record.key):
                 return IngestResult(record.key, "skipped")
@@ -128,7 +156,7 @@ class Tracker:
             elif self.extractor is not None:
                 drafts = await self.extractor.extract(record)
             else:
-                raise ValueError("Supply claims= or configure a ClaimExtractor for prose.")
+                raise ValueError("Reading prose needs a model: create the Tracker with llm=..., or pass claims=[...].")
             with self.store.transaction():
                 # Another tracker may have finished this item while extraction awaited a model.
                 if self.store.has_revision(*record.key):
@@ -139,7 +167,7 @@ class Tracker:
                     return IngestResult(record.key, "stale")
                 return await self._ingest_locked(record, rank, drafts)
 
-    async def ingest_many(self, records: Iterable[SourceRecord]) -> list[IngestResult]:
+    async def ingest_many(self, records: Iterable[str | SourceRecord | Mapping[str, Any]]) -> list[IngestResult]:
         return [await self.ingest(r) for r in records]
 
     async def _ingest_locked(self, record: SourceRecord, rank: str, drafts: list[ClaimDraft]) -> IngestResult:
@@ -164,7 +192,8 @@ class Tracker:
         vectors = self._vectors([f"{d.subject} {d.assertion} {d.scope or ''}" for d in valid])
         for i, (draft, vec) in enumerate(zip(valid, vectors, strict=True)):
             claim = self.store.insert_claim(record_id, record, i, draft, vec)
-            self.store.add_relationships(claim, draft.relationships)
+            self.store.add_relationships(claim, draft.relationships,
+                                         create_missing=self.config.auto_register_entities)
             outcome = await self._route(claim)
             if outcome.topic_id and outcome.review_id is None:
                 claim = self.store.get_claim(claim.id) or claim
@@ -175,14 +204,15 @@ class Tracker:
         return result
 
     def _vectors(self, texts: list[str]) -> list[list[float] | None]:
-        if self.embedder is None:
+        if self.embedder is None or not texts:
             return [None] * len(texts)
         return list(self.embedder.embed(texts))
 
     def _prepare_draft(self, record: SourceRecord, draft: ClaimDraft) -> tuple[ClaimDraft | None, str]:
-        attribution = detect_attribution(draft.quote, record.text)
-        if attribution is None:
+        quote = locate_quote(draft.quote, record.text)
+        if quote is None:
             return None, "supporting quote not found in record text"
+        attribution = detect_attribution(quote, record.text) or Attribution.ORIGINAL
         if draft.attribution != Attribution.ORIGINAL and attribution == Attribution.ORIGINAL:
             attribution = draft.attribution  # trust the extractor when it saw quoting we could not detect
         refs = dict.fromkeys(
@@ -193,7 +223,7 @@ class Tracker:
             ]
         )
         labels = dict.fromkeys([*record.labels, *draft.labels])
-        return replace(draft, attribution=attribution, ticket_refs=tuple(refs), labels=tuple(labels),
+        return replace(draft, quote=quote, attribution=attribution, ticket_refs=tuple(refs), labels=tuple(labels),
                        effective_at=to_utc_iso(draft.effective_at)), ""
 
     # ================================================================== topic routing
@@ -391,13 +421,22 @@ class Tracker:
 
     # ================================================================== read API
     def view(self, topic_id: str) -> ProgressView:
+        """Progress of one outcome, named by topic ID, title or alias."""
         return build_view(self.store, topic_id)
 
     def search(self, text: str, *, limit: int = 20) -> list[Event]:
         """Full-text search of live evidence, ranked and deduplicated by event."""
         return self.store.events_by_ids(self.store.search_ids(text, limit))
 
-    async def register_entity(self, entity: Entity) -> None:
+    async def register_entity(self, entity: Entity | str, kind: EntityKind | str | None = None,
+                              name: str | None = None, *, aliases: Iterable[str] = (),
+                              external_ids: Iterable[str] = ()) -> None:
+        """Declare an outcome, project, system or person up front, e.g. `register_entity("sso", "system",
+        "Single sign-on", aliases=["SSO"])`. Optional: unknown names met during ingestion are registered as found."""
+        if not isinstance(entity, Entity):
+            if kind is None:
+                raise TypeError("register_entity needs a kind: outcome, project, system or person")
+            entity = Entity(entity, EntityKind(kind), name or entity, tuple(aliases), tuple(external_ids))
         async with self._lock:
             with self.store.transaction():
                 self.store.put_entity(entity)
@@ -408,17 +447,19 @@ class Tracker:
                     else:
                         self.store.insert_topic(entity.name, None, entity.aliases, (), vec, topic_id=entity.id)
 
-    def entity_view(self, entity_id: str, *, role: Role | None = None) -> ThreadView:
+    def entity_view(self, entity_id: str, *, role: Role | str | None = None) -> ThreadView:
+        """Everything touching an entity, named by ID, name or alias; `role` narrows why (e.g. "reported_by")."""
         return build_thread_view(self.store, entity_id, role)
 
-    async def save_view(self, name: str, entity_id: str, *, role: Role | None = None) -> None:
+    async def save_view(self, name: str, entity_id: str, *, role: Role | str | None = None) -> None:
+        role = Role(role) if role else None
         async with self._lock:
             with self.store.transaction():
-                entity = self.store.get_entity(entity_id)
+                entity = self.store.find_entity(entity_id)
                 if not entity:
                     raise KeyError(entity_id)
                 validate_view_role(entity.kind, role)
-                self.store.save_view(name, entity_id, role)
+                self.store.save_view(name, entity.id, role)
 
     def saved_view(self, name: str) -> ThreadView:
         entity_id, role = self.store.view_rule(name)
@@ -428,12 +469,13 @@ class Tracker:
         """Re-index immutable text with the configured embedder without reprocessing any facts."""
         async with self._lock:
             with self.store.transaction():
-                for claim in self.store.claims(active_only=False):
-                    vec = self._vectors([f"{claim.subject} {claim.assertion} {claim.scope or ''}"])[0]
-                    self.store.set_embedding("claim", claim.id, vec)
-                for topic in self.store.list_topics():
-                    vec = self._vectors([" ".join([topic.title, topic.scope or "", *topic.aliases])])[0]
-                    self.store.set_embedding("topic", topic.id, vec)
+                claims = self.store.claims(active_only=False)
+                topics = self.store.list_topics()
+                texts = [f"{c.subject} {c.assertion} {c.scope or ''}" for c in claims]
+                texts += [" ".join([t.title, t.scope or "", *t.aliases]) for t in topics]
+                kinds = [("claim", c.id) for c in claims] + [("topic", t.id) for t in topics]
+                for (kind, row_id), vec in zip(kinds, self._vectors(texts), strict=True):
+                    self.store.set_embedding(kind, row_id, vec)
 
     def topics(self, labels: Iterable[str] = (), match: Literal["any", "all"] = "any") -> list[Topic]:
         wanted = set(labels)
@@ -590,7 +632,7 @@ class Tracker:
                     if outcome.topic_id:
                         await self._reconcile(self._require_claim(claim.id), outcome.topic_id)
 
-    async def correct_role(self, relationship_id: str, role: Role) -> None:
+    async def correct_role(self, relationship_id: str, role: Role | str) -> None:
         async with self._lock:
             with self.store.transaction():
                 self.store.correct_role(relationship_id, Role(role))

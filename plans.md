@@ -6,7 +6,9 @@
 
 ## 1. Scope and architecture
 
-**Input:** Normalized records containing `source`, `item_id`, `revision`, `timestamp`, `text`, and a source link. Thread IDs, ticket references, authors, and links to quoted records are optional. Building connectors is out of scope.
+**Input:** The text of an update. `source`, `item_id`, `revision`, `timestamp`, and a source link are optional details; when absent, the text identifies the item and the report time is now. Thread IDs, ticket references, authors, and links to quoted records are further optional context. Building connectors is out of scope.
+
+**Calling API:** One object and one write method: `Tracker(db, llm=..., embedder=...)`, then `await tracker.ingest(text)`. The caller supplies whatever it has for a model (a function, a client, or a local model path) and never assembles pipeline stages or registers entities first. Reads take an ID or a name. Enums are accepted as plain strings. Structured claims and replaceable stages remain available but are not required knowledge.
 
 **MVP stack:**
 
@@ -35,8 +37,8 @@ No model training or external inference service is required.
 | Step | Implementation |
 |---|---|
 | **1. Ingest** | Skip a revision already processed successfully. Commit its claims, event updates, and processing status together so retries are safe. |
-| **2. Extract** | Split the record into independently trackable claims. Allow zero claims for chatter. Validate supporting quotes against the input, preserve uncertainty, and distinguish when something happened from when it was reported. |
-| **3. Resolve entities** | Match stable IDs first, then aliases and contextual evidence. A claim may link to several entities. Leave ambiguous links unresolved rather than merging two people or projects because their names are similar. |
+| **2. Extract** | Split the record into independently trackable claims. Allow zero claims for chatter. Validate supporting quotes against the input, tolerating only whitespace and typographic differences and storing the verbatim span. Preserve uncertainty, and distinguish when something happened from when it was reported. |
+| **3. Resolve entities** | Match stable IDs first, then aliases and contextual evidence. A claim may link to several entities. Register a person, system, or project named for the first time; hand an unknown outcome name to routing. Leave ambiguous links unresolved rather than merging two people or projects because their names are similar. |
 | **4. Retrieve event candidates** | Combine exact references, entity links, text search, and optional embedding similarity. Source-thread membership is a hint, not a boundary: a duplicate may arrive through another project or person view. |
 | **5. Reconcile** | Compare the claim with candidate events using subject, action, scope, time, and modality. Apply the decision rules below. Do not merge on a similarity score alone. |
 | **6. Refresh views** | Recompute affected views from events and supported relationships. On source edits, supersede the old evidence and reassess affected facts; do not remove an event still supported by another source. |
@@ -71,7 +73,7 @@ Show a timeline and, where supported, **current state, last meaningful change, o
 - [ ] **M3 — Add prose extraction and semantic retrieval.** Run pretrained models locally. Use a labeled fixture set to check whether embeddings find paraphrases missed by text search and whether LLM comparison incorrectly merges distinct events.
 - [x] **M4 — Add progress and review.** Surface unresolved matches and conflicts. Allow a reviewer to split a false merge, merge duplicates, or correct a role, then rebuild affected views from the corrected records.
 
-**Implementation evidence:** `tests/test_tracker.py` covers M1, M2, M4 and the acceptance scenario below. `tests/test_install.py` installs a downstream wheel with a declared ThreadTrail dependency. For M3, local inference adapters, a labeled fixture, and a comparison runner are implemented (`threadtrail/local.py`, `threadtrail/benchmark.py`, `tests/test_retrieval.py`). Measuring actual pretrained embedding recall and LLM false merges remains open until the benchmark is run with chosen model weights; neither the fixture oracle nor a hashing embedder establishes model quality.
+**Implementation evidence:** `tests/test_tracker.py` covers M1, M2, M4 and the acceptance scenario below. `PlainTextTests` covers the text-only calling API with a scripted model. `tests/test_install.py` installs a downstream wheel with a declared ThreadTrail dependency. For M3, local inference adapters, a labeled fixture, and a comparison runner are implemented (`threadtrail/local.py`, `threadtrail/benchmark.py`, `tests/test_retrieval.py`). Measuring actual pretrained embedding recall and LLM false merges remains open until the benchmark is run with chosen model weights; neither the fixture oracle nor a hashing embedder establishes model quality.
 
 ## 6. MVP acceptance test
 

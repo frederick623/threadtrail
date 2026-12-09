@@ -141,7 +141,8 @@ def _sort_key(event: Event) -> tuple[str, str, str, str]:
 
 
 def build_view(store: TrackerStore, topic_id: str) -> ProgressView:
-    topic = store.get_topic(topic_id)
+    entity = store.find_entity(topic_id)
+    topic = store.get_topic(entity.id) if entity and entity.kind == EntityKind.OUTCOME else None
     if topic is None:
         raise KeyError(f"Unknown topic {topic_id}")
     return _progress(store, topic, store.events_for_topic(topic.id))
@@ -192,9 +193,10 @@ def validate_view_role(kind: EntityKind, role: Role | None) -> None:
 
 
 def build_thread_view(store: TrackerStore, entity_id: str, role: Role | None) -> ThreadView:
-    entity = store.get_entity(store.resolve_topic_id(entity_id))
+    entity = store.find_entity(entity_id)
     if entity is None:
         raise KeyError(entity_id)
+    role = Role(role) if role else None
     validate_view_role(entity.kind, role)
     events = store.active_events()
     evidence = {ev.claim_id: ev for event in events for ev in event.evidence if not ev.superseded}

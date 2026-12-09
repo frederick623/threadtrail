@@ -156,10 +156,11 @@ def _str_list(value: Any) -> tuple[str, ...]:
 def _relationships(items: Any) -> tuple[Relationship, ...]:
     result = []
     for row in items if isinstance(items, list) else ():
-        if not isinstance(row, dict) or not isinstance(row.get("target"), str):
+        target = _str_or_none(row.get("target")) if isinstance(row, dict) else None
+        if not target:
             continue
         try:
-            result.append(Relationship(Role(row.get("role")), row["target"], _str_or_none(row.get("subject")),
+            result.append(Relationship(Role(row.get("role")), target, _str_or_none(row.get("subject")),
                                        safe_utc_iso(row.get("valid_from")), safe_utc_iso(row.get("valid_to"))))
         except ValueError:
             continue

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -86,6 +87,11 @@ class Entity:
     name: str
     aliases: tuple[str, ...] = ()
     external_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", EntityKind(self.kind))
+        object.__setattr__(self, "aliases", tuple(self.aliases))
+        object.__setattr__(self, "external_ids", tuple(self.external_ids))
 
 
 @dataclass(frozen=True)
@@ -193,6 +199,18 @@ class SourceRecord:
         return (self.source, self.item_id, self.revision)
 
     @classmethod
+    def from_text(cls, text: str, *, source: str = "text", item_id: str | None = None, revision: str | int = "1",
+                  timestamp: str | datetime | None = None, link: str | None = None, thread_id: str | None = None,
+                  author: str | None = None) -> SourceRecord:
+        """Wrap bare text. Without an item_id the content identifies the item, so replaying it is a no-op;
+        without a timestamp it is taken as reported now."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Nothing to ingest: text is empty.")
+        return cls(source=source, item_id=item_id or hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
+                   revision=str(revision), recorded_at=timestamp or datetime.now(UTC), text=text, link=link,
+                   thread_id=thread_id, metadata={"author": author} if author else {})
+
+    @classmethod
     def from_mapping(cls, record: Mapping[str, Any]) -> SourceRecord:
         """Accept normalized input using either timestamp or recorded_at; preserve optional source context."""
         metadata = dict(record.get("metadata", {}))
@@ -225,6 +243,14 @@ class ClaimDraft:
     event_key: str | None = None
     resolves: tuple[str, ...] = ()
     conflicts_with: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Accept plain strings for enums and `(role, target[, subject])` tuples for relationships."""
+        self.kind, self.modality = ClaimKind(self.kind), Modality(self.modality)
+        self.certainty, self.attribution = Certainty(self.certainty), Attribution(self.attribution)
+        self.relationships = tuple(r if isinstance(r, Relationship) else Relationship(*r) for r in self.relationships)
+        for name in ("ticket_refs", "labels", "resolves", "conflicts_with"):
+            setattr(self, name, tuple(getattr(self, name)))
 
 
 @dataclass
